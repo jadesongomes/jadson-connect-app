@@ -1,0 +1,81 @@
+# Robo do Jadson Connect: a cada 10 minutos olha o codigo (repositorio privado).
+# Se a versao (versionCode) for mais nova que a ultima publicada, gera o APK assinado e publica aqui.
+name: Gerar e publicar APK
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      teste:
+        description: "So testar o build (nao publica)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gerar-apk
+  cancel-in-progress: false
+
+jobs:
+  gerar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o codigo (repositorio privado)
+        env:
+          FONTE_KEY: ${{ secrets.FONTE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$FONTE_KEY" | tr -d '\r' > ~/.ssh/fonte
+          chmod 600 ~/.ssh/fonte
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/fonte -o IdentitiesOnly=yes" git clone --depth 1 git@github.com:jadesongomes/jadson-connect.git fonte
+          rm -f ~/.ssh/fonte
+
+      - name: Ver se tem versao nova
+        id: versao
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(grep -o 'versionCode="[0-9]*"' fonte/android/AndroidManifest.xml | grep -o '[0-9]*')
+          ULT=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null | tr -dc '0-9')
+          ULT=${ULT:-0}
+          echo "versao no codigo: $V | ultima publicada: $ULT"
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          if [ "$V" -gt "$ULT" ] || [ "${{ inputs.teste }}" = "true" ]; then echo "gerar=sim" >> "$GITHUB_OUTPUT"; else echo "gerar=nao" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Java 17
+        if: steps.versao.outputs.gerar == 'sim'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gerar APK assinado
+        if: steps.versao.outputs.gerar == 'sim'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS_BRUTO: ${{ secrets.KS_PASS }}
+        run: |
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/jadson.keystore"
+          export KS="$RUNNER_TEMP/jadson.keystore"
+          export KS_PASS="$(printf '%s' "$KS_PASS_BRUTO" | tr -d '\r\n')"
+          bash fonte/android/build.sh "$GITHUB_WORKSPACE/JadsonConnect-v${{ steps.versao.outputs.v }}.apk"
+          rm -f "$KS"
+
+      - name: Guardar APK de teste
+        if: steps.versao.outputs.gerar == 'sim' && inputs.teste
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-teste
+          path: JadsonConnect-v*.apk
+
+      - name: Publicar versao
+        if: steps.versao.outputs.gerar == 'sim' && !inputs.teste
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=${{ steps.versao.outputs.v }}
+          gh release create "v$V" "JadsonConnect-v$V.apk" --repo "$GITHUB_REPOSITORY" --title "Jadson Connect v$V" --notes "Versao $V gerada automaticamente pelo GitHub."
